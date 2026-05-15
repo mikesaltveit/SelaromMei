@@ -1,0 +1,17 @@
+[package]
+name = "YOUR_WASMER_USERNAME/tintin"
+version = "0.1.0"
+description = "TINTIN - private two-person chat"
+
+[fs]
+"/app" = "app"
+"/config" = "config"
+
+[[command]]
+name = "run"
+module = "php/php:php"
+runner = "wasi"
+
+[command.annotations.wasi]
+main-args = ["-t", "/app", "-S", "localhost:8080"]
+env = ["PHPRC=/config/"]

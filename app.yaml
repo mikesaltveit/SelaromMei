@@ -1,0 +1,11 @@
+kind: wasmer.io/App.v0
+name: tintin
+owner: YOUR_WASMER_USERNAME
+package: .
+
+# Set these via: wasmer app env set tintin UPSTASH_REDIS_REST_URL=<value>
+#                wasmer app env set tintin UPSTASH_REDIS_REST_TOKEN=<value>
+# Do NOT commit real values here.
+env:
+  UPSTASH_REDIS_REST_URL: ""
+  UPSTASH_REDIS_REST_TOKEN: ""
