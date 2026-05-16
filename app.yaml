@@ -3,9 +3,11 @@ name: tintin
 owner: YOUR_WASMER_USERNAME
 package: .
 
-# Set these via: wasmer app env set tintin UPSTASH_REDIS_REST_URL=<value>
-#                wasmer app env set tintin UPSTASH_REDIS_REST_TOKEN=<value>
-# Do NOT commit real values here.
+# Set these after first deploy via:
+#   wasmer app env set tintin FILEN_EMAIL=your@email.com
+#   wasmer app env set tintin FILEN_PASSWORD=yourpassword
+#   wasmer app env set tintin DOWNLOAD_PASSWORD=yourpassword
 env:
-  UPSTASH_REDIS_REST_URL: ""
-  UPSTASH_REDIS_REST_TOKEN: ""
+  FILEN_EMAIL: ""
+  FILEN_PASSWORD: ""
+  DOWNLOAD_PASSWORD: "asdfasdf"

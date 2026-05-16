@@ -1,353 +1,275 @@
 <?php
-// ── Config ────────────────────────────────────────────────────────────────────
-$redis_url   = getenv('UPSTASH_REDIS_REST_URL');
-$redis_token = getenv('UPSTASH_REDIS_REST_TOKEN');
-$chat_key    = 'tintin:messages';
-$max_msgs    = 100;
+require '/lib/filen.php';
 
-// ── Upstash helper ────────────────────────────────────────────────────────────
-function upstash(string $path, $body = null) {
-    global $redis_url, $redis_token;
-    $opts = [
-        'http' => [
-            'method'  => $body !== null ? 'POST' : 'GET',
-            'header'  => "Authorization: Bearer $redis_token\r\nContent-Type: application/json\r\n",
-            'content' => $body !== null ? json_encode($body) : null,
-            'ignore_errors' => true,
-        ]
-    ];
-    $raw = @file_get_contents($redis_url . $path, false, stream_context_create($opts));
-    return $raw ? json_decode($raw, true) : null;
+define('DOWNLOAD_PASSWORD', getenv('DOWNLOAD_PASSWORD') ?: 'asdfasdf');
+define('PENDING_FOLDER',    'drop_pending');
+
+// ── Shared: authenticate once per request ────────────────────────────────────
+function get_filen(): array {
+    static $cache = null;
+    if ($cache) return $cache;
+    $cache = filen_auth(getenv('FILEN_EMAIL'), getenv('FILEN_PASSWORD'));
+    return $cache;
 }
 
-// ── API routes ────────────────────────────────────────────────────────────────
-$action = $_GET['action'] ?? '';
-
-if ($action === 'send' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    header('Content-Type: application/json');
-    $data   = json_decode(file_get_contents('php://input'), true);
-    $sender = trim(htmlspecialchars($data['sender'] ?? ''));
-    $text   = trim(htmlspecialchars($data['text'] ?? ''));
-    if ($sender === '' || $text === '') { echo '{"ok":false}'; exit; }
-    $msg = json_encode(['sender' => $sender, 'text' => $text, 'ts' => time()]);
-    upstash("/lpush/$chat_key", [$msg]);
-    upstash("/ltrim/$chat_key/0/" . ($max_msgs - 1));
-    echo '{"ok":true}';
-    exit;
+function get_pending_folder(): string {
+    static $uuid = null;
+    if ($uuid) return $uuid;
+    ['api_key' => $api_key, 'master_key' => $master_key] = get_filen();
+    $base = filen_base_folder($api_key);
+    $uuid = filen_get_or_create_folder(PENDING_FOLDER, $base, $api_key, $master_key);
+    return $uuid;
 }
 
-if ($action === 'poll') {
-    header('Content-Type: application/json');
-    $since  = (int)($_GET['since'] ?? 0);
-    $result = upstash("/lrange/$chat_key/0/-1");
-    $items  = array_reverse($result['result'] ?? []); // oldest first
-    $msgs   = array_map('json_decode', $items);
-    if ($since > 0) {
-        $msgs = array_values(array_filter($msgs, fn($m) => ($m->ts ?? 0) > $since));
+// ── API: upload ───────────────────────────────────────────────────────────────
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'upload') {
+    ['api_key' => $ak, 'master_key' => $mk] = get_filen();
+    $folder = get_pending_folder();
+
+    // Store message
+    $msg = trim($_POST['message'] ?? '');
+    if ($msg !== '') {
+        filen_store_message($msg, $folder, $ak, $mk);
     }
-    echo json_encode($msgs);
+
+    // Store files
+    foreach ($_FILES['files']['error'] ?? [] as $i => $err) {
+        if ($err !== UPLOAD_ERR_OK) continue;
+        $filename = basename($_FILES['files']['name'][$i]);
+        $mime     = mime_content_type($_FILES['files']['tmp_name'][$i]) ?: 'application/octet-stream';
+        $content  = file_get_contents($_FILES['files']['tmp_name'][$i]);
+        if ($content !== false) {
+            filen_upload_file($content, $filename, $mime, $folder, $ak, $mk);
+        }
+    }
+
+    header('Location: /?sent=1');
     exit;
 }
 
-// ── HTML UI ───────────────────────────────────────────────────────────────────
-?><!DOCTYPE html>
+// ── API: download ─────────────────────────────────────────────────────────────
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'download') {
+    if ($_POST['password'] !== DOWNLOAD_PASSWORD) {
+        header('Location: /?page=collect&err=1');
+        exit;
+    }
+
+    ['api_key' => $ak, 'master_key' => $mk] = get_filen();
+    $folder = get_pending_folder();
+    $items  = filen_list_folder($folder, $ak, $mk);
+
+    if (empty($items)) {
+        header('Location: /?page=collect&empty=1');
+        exit;
+    }
+
+    // Build zip in /tmp
+    $zip_path = '/tmp/data_' . time() . '.zip';
+    $zip = new ZipArchive();
+    $zip->open($zip_path, ZipArchive::CREATE | ZipArchive::OVERWRITE);
+
+    $msgs_txt = '';
+    $seen     = [];
+
+    foreach ($items as $item) {
+        $content = filen_download_file($item, $ak);
+        if ($content === null) continue;
+
+        // Messages stored as __msg_*.json — collect into messages.txt
+        if (str_starts_with($item['name'], '__msg_') && str_ends_with($item['name'], '.json')) {
+            $m = json_decode($content, true);
+            if ($m) $msgs_txt .= date('Y-m-d H:i:s', $m['ts'] ?? 0) . "\n" . ($m['text'] ?? '') . "\n\n---\n\n";
+            filen_trash_item($item['uuid'], $ak);
+            continue;
+        }
+
+        // Regular file — deduplicate name in zip
+        $name = $item['name'];
+        $n    = 1;
+        while (isset($seen[$name])) {
+            $ext  = pathinfo($item['name'], PATHINFO_EXTENSION);
+            $base = pathinfo($item['name'], PATHINFO_FILENAME);
+            $name = $base . "_$n" . ($ext ? ".$ext" : '');
+            $n++;
+        }
+        $seen[$name] = true;
+        $zip->addFromString($name, $content);
+        filen_trash_item($item['uuid'], $ak);
+    }
+
+    if ($msgs_txt !== '') {
+        $zip->addFromString('messages.txt', trim($msgs_txt));
+    }
+
+    $zip->close();
+
+    $size = filesize($zip_path);
+    header('Content-Type: application/zip');
+    header('Content-Disposition: attachment; filename="data.zip"');
+    header('Content-Length: ' . $size);
+    readfile($zip_path);
+    unlink($zip_path);
+    exit;
+}
+
+// ── Page routing ──────────────────────────────────────────────────────────────
+$page = $_GET['page'] ?? 'home';
+?>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TINTIN</title>
+<title>Drop</title>
 <style>
-  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
-
-  body {
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
-    background: #0f0f0f;
-    color: #e8e8e8;
-    height: 100dvh;
-    display: flex;
-    flex-direction: column;
-  }
-
-  header {
-    padding: 14px 20px;
-    font-size: 13px;
-    font-weight: 600;
-    letter-spacing: .12em;
-    text-transform: uppercase;
-    color: #888;
-    border-bottom: 1px solid #1e1e1e;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  header .dot {
-    width: 8px; height: 8px;
-    background: #22c55e;
-    border-radius: 50%;
-  }
-
-  #chat {
-    flex: 1;
-    overflow-y: auto;
-    padding: 20px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    scroll-behavior: smooth;
-  }
-
-  .msg {
-    max-width: 72%;
-    padding: 10px 14px;
-    border-radius: 18px;
-    font-size: 15px;
-    line-height: 1.45;
-    word-break: break-word;
-  }
-
-  .msg.mine {
-    align-self: flex-end;
-    background: #2563eb;
-    color: #fff;
-    border-bottom-right-radius: 4px;
-  }
-
-  .msg.theirs {
-    align-self: flex-start;
-    background: #1e1e1e;
-    color: #e8e8e8;
-    border-bottom-left-radius: 4px;
-  }
-
-  .msg .meta {
-    font-size: 11px;
-    margin-top: 4px;
-    opacity: .55;
-  }
-
-  .msg.mine .meta { text-align: right; }
-
-  #bar {
-    display: flex;
-    gap: 8px;
-    padding: 12px 16px;
-    border-top: 1px solid #1e1e1e;
-    background: #0f0f0f;
-  }
-
-  #input {
-    flex: 1;
-    background: #1a1a1a;
-    border: 1px solid #2a2a2a;
-    border-radius: 22px;
-    padding: 10px 16px;
-    font-size: 15px;
-    color: #e8e8e8;
-    outline: none;
-    resize: none;
-    line-height: 1.4;
-    max-height: 120px;
-    overflow-y: auto;
-  }
-
-  #input:focus { border-color: #2563eb; }
-
-  #send {
-    background: #2563eb;
-    border: none;
-    border-radius: 50%;
-    width: 44px; height: 44px;
-    cursor: pointer;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    transition: background .15s;
-  }
-
-  #send:hover { background: #1d4ed8; }
-
-  #send svg { width: 18px; height: 18px; fill: #fff; }
-
-  /* Name prompt overlay */
-  #overlay {
-    position: fixed; inset: 0;
-    background: rgba(0,0,0,.8);
-    display: flex; align-items: center; justify-content: center;
-    z-index: 99;
-  }
-
-  #overlay.hidden { display: none; }
-
-  #prompt-box {
-    background: #1a1a1a;
-    border: 1px solid #2a2a2a;
-    border-radius: 16px;
-    padding: 32px;
-    width: min(360px, 90vw);
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  #prompt-box h2 { font-size: 20px; }
-  #prompt-box p  { font-size: 14px; color: #888; line-height: 1.5; }
-
-  #name-input {
-    background: #0f0f0f;
-    border: 1px solid #2a2a2a;
-    border-radius: 10px;
-    padding: 10px 14px;
-    font-size: 15px;
-    color: #e8e8e8;
-    outline: none;
-    width: 100%;
-  }
-
-  #name-input:focus { border-color: #2563eb; }
-
-  #name-btn {
-    background: #2563eb;
-    border: none;
-    border-radius: 10px;
-    padding: 12px;
-    color: #fff;
-    font-size: 15px;
-    font-weight: 600;
-    cursor: pointer;
-    width: 100%;
-  }
-
-  #name-btn:hover { background: #1d4ed8; }
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+:root {
+  --bg:      #0c0c0c;
+  --surface: #141414;
+  --border:  #222;
+  --muted:   #555;
+  --text:    #ddd;
+  --accent:  #2563eb;
+  --radius:  10px;
+}
+body {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  background: var(--bg); color: var(--text);
+  min-height: 100dvh; display: flex; flex-direction: column;
+  align-items: center; padding: 48px 16px 64px;
+}
+nav { width: 100%; max-width: 560px; display: flex; gap: 4px; margin-bottom: 48px; }
+nav a { color: var(--muted); text-decoration: none; font-size: 13px; padding: 6px 12px; border-radius: 6px; transition: color .15s; }
+nav a:hover, nav a.active { color: var(--text); }
+.card { width: 100%; max-width: 560px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 32px; }
+h1 { font-size: 20px; font-weight: 600; margin-bottom: 8px; }
+p  { font-size: 14px; color: var(--muted); line-height: 1.6; }
+.spacer { height: 24px; }
+label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; letter-spacing: .04em; text-transform: uppercase; }
+textarea, input[type=password] {
+  width: 100%; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 10px 14px; font-size: 14px; color: var(--text); outline: none; font-family: inherit;
+}
+textarea { resize: vertical; min-height: 100px; }
+textarea:focus, input:focus { border-color: var(--accent); }
+.drop-zone {
+  border: 1px dashed var(--border); border-radius: var(--radius); padding: 32px 20px;
+  text-align: center; cursor: pointer; transition: border-color .15s; position: relative;
+}
+.drop-zone:hover, .drop-zone.over { border-color: var(--accent); }
+.drop-zone input[type=file] { position: absolute; inset: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+.drop-label { font-size: 14px; color: var(--muted); pointer-events: none; }
+.drop-label strong { color: var(--text); }
+#file-list { margin-top: 12px; font-size: 13px; color: var(--muted); text-align: left; }
+#file-list li { list-style: none; padding: 2px 0; }
+button {
+  display: block; width: 100%; background: var(--accent); color: #fff; border: none;
+  border-radius: var(--radius); padding: 12px 20px; font-size: 14px; font-weight: 600;
+  cursor: pointer; font-family: inherit; transition: opacity .15s;
+}
+button:hover { opacity: .85; }
+.notice { font-size: 13px; padding: 10px 14px; border-radius: var(--radius); margin-bottom: 20px; }
+.notice.ok   { background: #14532d22; border: 1px solid #16a34a44; color: #4ade80; }
+.notice.err  { background: #7f1d1d22; border: 1px solid #dc262644; color: #f87171; }
+.notice.info { background: #1e3a5f22; border: 1px solid #2563eb44; color: #60a5fa; }
+.home-links { display: flex; gap: 12px; margin-top: 32px; }
+.home-links a {
+  flex: 1; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 20px; text-decoration: none; color: var(--text); font-size: 14px;
+  transition: border-color .15s; text-align: center;
+}
+.home-links a:hover { border-color: var(--accent); }
+.home-links a span { display: block; font-size: 22px; margin-bottom: 8px; }
+.home-links a small { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
+<nav>
+  <a href="/" class="<?= $page === 'home'    ? 'active' : '' ?>">Home</a>
+  <a href="/?page=leave"   class="<?= $page === 'leave'   ? 'active' : '' ?>">Leave something</a>
+  <a href="/?page=collect" class="<?= $page === 'collect' ? 'active' : '' ?>">Collect</a>
+</nav>
 
-<div id="overlay">
-  <div id="prompt-box">
-    <h2>Who are you?</h2>
-    <p>Enter your name. It'll be saved in this browser so you don't have to type it again.</p>
-    <input id="name-input" type="text" placeholder="Your name" maxlength="32" autocomplete="off">
-    <button id="name-btn">Start chatting</button>
+<?php if ($page === 'home'): ?>
+<div class="card">
+  <h1>Drop</h1>
+  <div class="spacer"></div>
+  <p>A private place to leave files and messages.<br>Anything left here can be collected once — then it's gone.</p>
+  <div class="home-links">
+    <a href="/?page=leave">
+      <span>&#8679;</span>Leave something<br><small>Files or a message</small>
+    </a>
+    <a href="/?page=collect">
+      <span>&#8681;</span>Collect<br><small>Download &amp; clear</small>
+    </a>
   </div>
 </div>
 
-<header>
-  <span class="dot"></span>
-  TINTIN
-</header>
-
-<div id="chat"></div>
-
-<div id="bar">
-  <textarea id="input" rows="1" placeholder="Message…"></textarea>
-  <button id="send">
-    <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
-  </button>
+<?php elseif ($page === 'leave'): ?>
+<div class="card">
+  <h1>Leave something</h1>
+  <div class="spacer"></div>
+  <?php if (isset($_GET['sent'])): ?>
+    <div class="notice ok">Received.</div>
+  <?php endif; ?>
+  <form method="POST" enctype="multipart/form-data">
+    <input type="hidden" name="action" value="upload">
+    <label>Message (optional)</label>
+    <textarea name="message" placeholder="Write something…"></textarea>
+    <div class="spacer"></div>
+    <label>Files (optional)</label>
+    <div class="drop-zone" id="dropzone">
+      <input type="file" name="files[]" id="file-input" multiple accept="image/*,video/*">
+      <p class="drop-label">Drag files here or <strong>click to browse</strong></p>
+      <ul id="file-list"></ul>
+    </div>
+    <div class="spacer"></div>
+    <button type="submit">Send</button>
+  </form>
 </div>
 
+<?php elseif ($page === 'collect'): ?>
+<div class="card">
+  <h1>Collect</h1>
+  <div class="spacer"></div>
+  <?php if (isset($_GET['err'])): ?>
+    <div class="notice err">Wrong password.</div>
+  <?php elseif (isset($_GET['empty'])): ?>
+    <div class="notice info">Nothing here yet.</div>
+  <?php endif; ?>
+  <form method="POST">
+    <input type="hidden" name="action" value="download">
+    <label>Password</label>
+    <input type="password" name="password" placeholder="Enter password" autofocus>
+    <div class="spacer"></div>
+    <button type="submit">Download everything</button>
+  </form>
+</div>
+<?php endif; ?>
+
 <script>
-const ME_KEY = 'tintin_name';
-let myName   = localStorage.getItem(ME_KEY) || '';
-let lastTs   = 0;
-
-// ── Name prompt ───────────────────────────────────────────────────────────────
-const overlay   = document.getElementById('overlay');
-const nameInput = document.getElementById('name-input');
-const nameBtn   = document.getElementById('name-btn');
-
-function initName() {
-  if (myName) { overlay.classList.add('hidden'); startPolling(); return; }
-  overlay.classList.remove('hidden');
-  nameInput.focus();
-}
-
-function saveName() {
-  const v = nameInput.value.trim();
-  if (!v) return;
-  myName = v;
-  localStorage.setItem(ME_KEY, myName);
-  overlay.classList.add('hidden');
-  startPolling();
-}
-
-nameBtn.addEventListener('click', saveName);
-nameInput.addEventListener('keydown', e => { if (e.key === 'Enter') saveName(); });
-
-// ── Chat ──────────────────────────────────────────────────────────────────────
-const chat = document.getElementById('chat');
-
-function fmt(ts) {
-  return new Date(ts * 1000).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
-}
-
-function appendMsg(m, scroll = false) {
-  const mine = m.sender === myName;
-  const el   = document.createElement('div');
-  el.className = 'msg ' + (mine ? 'mine' : 'theirs');
-  el.innerHTML = `
-    <div class="text">${m.text}</div>
-    <div class="meta">${mine ? '' : m.sender + ' · '}${fmt(m.ts)}</div>
-  `;
-  chat.appendChild(el);
-  if (scroll || mine) chat.scrollTop = chat.scrollHeight;
-}
-
-async function poll() {
-  try {
-    const r = await fetch(`?action=poll&since=${lastTs}`);
-    const msgs = await r.json();
-    if (msgs.length) {
-      msgs.forEach(m => appendMsg(m));
-      lastTs = msgs[msgs.length - 1].ts;
-      chat.scrollTop = chat.scrollHeight;
-    }
-  } catch (_) {}
-}
-
-async function loadHistory() {
-  const r    = await fetch('?action=poll&since=0');
-  const msgs = await r.json();
-  msgs.forEach(m => appendMsg(m));
-  if (msgs.length) lastTs = msgs[msgs.length - 1].ts;
-  chat.scrollTop = chat.scrollHeight;
-}
-
-function startPolling() {
-  loadHistory();
-  setInterval(poll, 3000);
-}
-
-// ── Send ──────────────────────────────────────────────────────────────────────
-const input = document.getElementById('input');
-const send  = document.getElementById('send');
-
-async function sendMsg() {
-  const text = input.value.trim();
-  if (!text || !myName) return;
-  input.value = '';
-  input.style.height = '';
-  await fetch('?action=send', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ sender: myName, text })
+const input = document.getElementById('file-input');
+const dz    = document.getElementById('dropzone');
+const list  = document.getElementById('file-list');
+if (input) {
+  const update = () => {
+    list.innerHTML = '';
+    Array.from(input.files).forEach(f => {
+      const li = document.createElement('li');
+      li.textContent = f.name + ' — ' + (f.size/1024/1024).toFixed(1) + ' MB';
+      list.appendChild(li);
+    });
+  };
+  input.addEventListener('change', update);
+  dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('over'); });
+  dz.addEventListener('dragleave', () => dz.classList.remove('over'));
+  dz.addEventListener('drop', e => {
+    e.preventDefault(); dz.classList.remove('over');
+    const dt = new DataTransfer();
+    Array.from(e.dataTransfer.files).forEach(f => dt.items.add(f));
+    input.files = dt.files; update();
   });
-  poll();
 }
-
-send.addEventListener('click', sendMsg);
-input.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendMsg(); }
-});
-
-// Auto-resize textarea
-input.addEventListener('input', () => {
-  input.style.height = 'auto';
-  input.style.height = input.scrollHeight + 'px';
-});
-
-initName();
 </script>
 </body>
 </html>

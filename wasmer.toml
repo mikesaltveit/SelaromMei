@@ -1,10 +1,11 @@
 [package]
 name = "YOUR_WASMER_USERNAME/tintin"
 version = "0.1.0"
-description = "TINTIN - private two-person chat"
+description = "secure drop"
 
 [fs]
-"/app" = "app"
+"/app"    = "app"
+"/lib"    = "lib"
 "/config" = "config"
 
 [[command]]
