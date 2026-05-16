@@ -1,7 +1,10 @@
 [package]
-name = "YOUR_WASMER_USERNAME/tintin"
+name = "mikesaltveit/tintin"
 version = "0.1.0"
 description = "secure drop"
+
+[dependencies]
+"php/php" = "*"
 
 [fs]
 "/app"    = "app"

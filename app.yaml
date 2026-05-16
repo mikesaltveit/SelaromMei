@@ -1,13 +1,9 @@
-kind: wasmer.io/App.v0
 name: tintin
-owner: YOUR_WASMER_USERNAME
+app_id: da_R36ILtlUZ7G4
+owner: mikesaltveit
 package: .
-
-# Set these after first deploy via:
-#   wasmer app env set tintin FILEN_EMAIL=your@email.com
-#   wasmer app env set tintin FILEN_PASSWORD=yourpassword
-#   wasmer app env set tintin DOWNLOAD_PASSWORD=yourpassword
 env:
-  FILEN_EMAIL: ""
-  FILEN_PASSWORD: ""
-  DOWNLOAD_PASSWORD: "asdfasdf"
+  FILEN_EMAIL: ''
+  FILEN_PASSWORD: ''
+  DOWNLOAD_PASSWORD: asdfasdf
+kind: wasmer.io/App.v0
