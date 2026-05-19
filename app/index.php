@@ -112,6 +112,73 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'downl
     exit;
 }
 
+// ── Debug page ────────────────────────────────────────────────────────────────
+if (($_GET['page'] ?? '') === 'debug' && ($_GET['pw'] ?? '') === DOWNLOAD_PASSWORD) {
+    header('Content-Type: text/plain');
+
+    echo "=== ENV ===\n";
+    echo 'FILEN_EMAIL:    ' . (getenv('FILEN_EMAIL')    ? '✓ set' : '✗ MISSING') . "\n";
+    echo 'FILEN_PASSWORD: ' . (getenv('FILEN_PASSWORD') ? '✓ set' : '✗ MISSING') . "\n";
+    echo 'DOWNLOAD_PASSWORD: ' . (getenv('DOWNLOAD_PASSWORD') ? '✓ set' : '✗ MISSING') . "\n\n";
+
+    echo "=== OPENSSL ===\n";
+    if (function_exists('openssl_encrypt')) {
+        $key  = str_repeat('a', 32);
+        $iv   = str_repeat('b', 12);
+        $tag  = '';
+        $enc  = openssl_encrypt('test', 'aes-256-gcm', $key, OPENSSL_RAW_DATA, $iv, $tag);
+        echo ($enc !== false ? '✓ openssl_encrypt AES-256-GCM works' : '✗ openssl_encrypt returned false') . "\n\n";
+    } else {
+        echo "✗ openssl_encrypt not available\n\n";
+    }
+
+    echo "=== FILEN AUTH ===\n";
+    $email = getenv('FILEN_EMAIL');
+    $pass  = getenv('FILEN_PASSWORD');
+    $info_raw = @file_get_contents(FILEN_API . '/v3/auth/info?email=' . rawurlencode($email));
+    $info     = json_decode($info_raw, true);
+    echo 'auth/info status: ' . ($info['status'] ?? 'null') . "\n";
+    echo 'salt present: '     . (!empty($info['data']['salt']) ? '✓' : '✗') . "\n";
+    $salt     = $info['data']['salt'] ?? '';
+    $auth_ver = $info['data']['authVersion'] ?? 0;
+    echo "authVersion: $auth_ver\n";
+
+    $derived    = hash_pbkdf2('sha512', $pass, $salt, 200000, 64, true);
+    $hex        = bin2hex($derived);
+    $master_key = substr($hex, 0, 64);
+    $login_pw   = hash('sha512', substr($hex, 64));
+
+    $login_body = json_encode(['email' => $email, 'password' => $login_pw, 'authVersion' => $auth_ver, 'twoFactorCode' => 'XXXXXX']);
+    $ctx = stream_context_create(['http' => ['method' => 'POST', 'header' => "Content-Type: application/json\r\n", 'content' => $login_body, 'ignore_errors' => true]]);
+    $login_raw  = @file_get_contents(FILEN_API . '/v3/login', false, $ctx);
+    $login_resp = json_decode($login_raw, true);
+    echo 'login status: '  . ($login_resp['status'] ?? 'null') . "\n";
+    echo 'apiKey present: ' . (!empty($login_resp['data']['apiKey']) ? '✓' : '✗ ' . ($login_resp['message'] ?? '')) . "\n\n";
+
+    $api_key = $login_resp['data']['apiKey'] ?? '';
+
+    echo "=== BASE FOLDER ===\n";
+    $base = filen_base_folder($api_key);
+    echo 'base folder UUID: ' . ($base ?: '✗ empty') . "\n\n";
+
+    echo "=== PENDING FOLDER ===\n";
+    $folder = filen_get_or_create_folder(PENDING_FOLDER, $base, $api_key, $master_key);
+    echo 'pending folder UUID: ' . ($folder ?: '✗ empty') . "\n\n";
+
+    echo "=== TEST UPLOAD ===\n";
+    $ok = filen_upload_file('hello debug', 'debug_test.txt', 'text/plain', $folder, $api_key, $master_key);
+    echo 'upload result: ' . ($ok ? '✓ success' : '✗ failed') . "\n\n";
+
+    echo "=== FOLDER LISTING ===\n";
+    $items = filen_list_folder($folder, $api_key, $master_key);
+    echo 'items found: ' . count($items) . "\n";
+    foreach ($items as $item) {
+        echo '  - ' . $item['name'] . ' (' . $item['size'] . " bytes)\n";
+    }
+
+    exit;
+}
+
 // ── Page routing ──────────────────────────────────────────────────────────────
 $page = $_GET['page'] ?? 'home';
 ?>
